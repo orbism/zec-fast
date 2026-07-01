@@ -1,0 +1,154 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Character {
+  id             String   @id @default(cuid())
+  username       String   @unique
+  characterKey   String   @unique // bcrypt hash of the issued passphrase
+  class          String   // miner | shielder | trader
+  level          Int      @default(1)
+  hp             Int      @default(100)
+  maxHp          Int      @default(100)
+  atk            Int      @default(10)
+  def            Int      @default(5)
+  zatoshis       BigInt   @default(0)
+  gear           String[] @default([])
+  payoutAddress  String?  // optional z-addr for prize payouts
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  sessions       Session[]
+  weeklyEntries  WeeklyEntry[]
+  leaderboard    Leaderboard[]
+}
+
+model Session {
+  id          String    @id @default(cuid())
+  characterId String
+  token       String    @unique @default(cuid())
+  expiresAt   DateTime
+  createdAt   DateTime  @default(now())
+
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+}
+
+model DepositAddress {
+  id          String    @id @default(cuid())
+  address     String    @unique
+  used        Boolean   @default(false)
+  characterId String?   // set after payment confirmed
+  expiresAt   DateTime
+  createdAt   DateTime  @default(now())
+}
+
+model WeeklyEntry {
+  id            String    @id @default(cuid())
+  characterId   String
+  weekId        String    // ISO week string e.g. "2026-W26"
+  entryFeePaid  Boolean   @default(false)
+  score         Int       @default(0)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  character     Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@unique([characterId, weekId])
+}
+
+model WeeklyCommitment {
+  id               String   @id @default(cuid())
+  weekId           String   @unique
+  leaderboardHash  String   // sha256(leaderboard_JSON + weekId)
+  txid             String?  // on-chain commitment tx, null until broadcast
+  paidOut          Boolean  @default(false)
+  createdAt        DateTime @default(now())
+}
+
+model Leaderboard {
+  id          String   @id @default(cuid())
+  weekId      String
+  characterId String
+  rank        Int
+  score       Int
+  payout      BigInt   @default(0) // zatoshis paid out
+
+  character   Character @relation(fields: [characterId], references: [id], onDelete: Cascade)
+
+  @@unique([weekId, characterId])
+  @@index([weekId, rank])
+}
+
+// ── ZEC-OS User Accounts ──────────────────────────────────────────────────
+
+model User {
+  id          String   @id @default(cuid())
+  address     String   @unique
+  displayName String?
+  isVerified  Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  sessions    UserSession[]
+  challenges  AuthChallenge[]
+  settings    UserSettings?
+  watchlist   UserWatchlist?
+  state       UserState?
+}
+
+model UserSession {
+  id        String   @id @default(cuid())
+  userId    String
+  token     String   @unique @default(cuid())
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model AuthChallenge {
+  id        String   @id @default(cuid())
+  nonce     String   @unique
+  userId    String
+  valueZat  Int
+  toAddress String
+  zip321    String
+  verified  Boolean  @default(false)
+  sessionId String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UserSettings {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  data      Json     @default("{}")
+  updatedAt DateTime @updatedAt
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UserWatchlist {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  data      Json     @default("{\"addresses\":[]}")
+  updatedAt DateTime @updatedAt
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UserState {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  data      Json     @default("{}")
+  updatedAt DateTime @updatedAt
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
