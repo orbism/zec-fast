@@ -2,12 +2,21 @@ import { FastifyInstance, FastifyRequest } from 'fastify';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 
-async function getUser(req: FastifyRequest) {
+export async function getUser(req: FastifyRequest) {
   const auth = req.headers.authorization;
   if (!auth?.startsWith('Bearer ')) return null;
   const token = auth.slice(7);
   const session = await prisma.userSession.findUnique({ where: { token }, include: { user: true } });
   if (!session || session.expiresAt < new Date()) return null;
+  if (session.revokedAt) return null; // superseded by a newer login for this user
+  // Sessions are only issued after ownership verification, but old/stray
+  // sessions for unverified users must not grant access either.
+  if (!session.user.isVerified) return null;
+  if (session.user.frozen === 'all') return null; // sysop-frozen: no access at all
+  // Presence heartbeat — at most one write per user per minute
+  if (Date.now() - session.lastSeenAt.getTime() > 60_000) {
+    prisma.userSession.update({ where: { token }, data: { lastSeenAt: new Date() } }).catch(() => {});
+  }
   return session.user;
 }
 
@@ -15,17 +24,34 @@ export async function userRoutes(server: FastifyInstance) {
   server.get('/profile', async (req, reply) => {
     const user = await getUser(req);
     if (!user) return reply.status(401).send({ error: 'Unauthorized' });
-    return reply.send({ address: user.address, displayName: user.displayName, isVerified: user.isVerified });
+    return reply.send({
+      address: user.address,
+      displayName: user.displayName,
+      isVerified: user.isVerified,
+      createdAt: user.createdAt,
+      hasPassword: Boolean(user.passwordHash),
+    });
   });
 
   server.put<{ Body: { displayName?: string } }>('/profile', async (req, reply) => {
     const user = await getUser(req);
     if (!user) return reply.status(401).send({ error: 'Unauthorized' });
-    const updated = await prisma.user.update({
-      where: { id: user.id },
-      data: { displayName: req.body?.displayName?.trim() || null },
-    });
-    return reply.send({ address: updated.address, displayName: updated.displayName, isVerified: updated.isVerified });
+    const name = req.body?.displayName?.trim() || null;
+    const nameKey = name?.toLowerCase() ?? null;
+    if (nameKey) {
+      const holder = await prisma.user.findUnique({ where: { nameKey } });
+      if (holder && holder.id !== user.id)
+        return reply.status(409).send({ error: 'That display name is already taken' });
+    }
+    try {
+      const updated = await prisma.user.update({
+        where: { id: user.id },
+        data: { displayName: name, nameKey },
+      });
+      return reply.send({ address: updated.address, displayName: updated.displayName, isVerified: updated.isVerified });
+    } catch {
+      return reply.status(409).send({ error: 'That display name is already taken' });
+    }
   });
 
   server.get('/settings', async (req, reply) => {
@@ -65,6 +91,18 @@ export async function userRoutes(server: FastifyInstance) {
     });
     return reply.send({ ok: true });
   });
+
+  // BBS RPG save (read-only — the engine at /api/rpg/run/* owns writes)
+  server.get('/game', async (req, reply) => {
+    const user = await getUser(req);
+    if (!user) return reply.status(401).send({ error: 'Unauthorized' });
+    const g = await prisma.userGame.findUnique({ where: { userId: user.id } });
+    return reply.send(g ? { data: g.data, level: g.level, class: g.class, score: g.score } : {});
+  });
+
+  // NOTE: there is deliberately no PUT /game. Game state is written exclusively
+  // by the server-side engine (/api/rpg/run/*) — a client-writable save would be
+  // a score-forgery vector for the paid tournament.
 
   server.get('/state', async (req, reply) => {
     const user = await getUser(req);

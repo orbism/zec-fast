@@ -3,6 +3,8 @@ import cors from '@fastify/cors';
 import { registerRoutes } from './api/routes';
 import { startPaymentWatcher } from './payment/watcher';
 import { startPayoutCron } from './payout/cron';
+import { startContestTicker } from './api/contest';
+import { startAuthReconciler } from './api/auth';
 
 const server = Fastify({ logger: true });
 
@@ -16,10 +18,12 @@ async function main() {
 
   // Start background services
   startPaymentWatcher();
+  startAuthReconciler(); // services late / tab-closed verification payments
 
   if (process.env.GAMBLING_MODE === 'live' || process.env.GAMBLING_MODE === 'test') {
     startPayoutCron();
   }
+  startContestTicker(); // admin-scheduled tournaments (auto open/close)
 }
 
 main().catch((err) => {

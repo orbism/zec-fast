@@ -87,10 +87,16 @@ model Leaderboard {
 // ── ZEC-OS User Accounts ──────────────────────────────────────────────────
 
 model User {
-  id          String   @id @default(cuid())
-  address     String   @unique
-  displayName String?
-  isVerified  Boolean  @default(false)
+  id           String   @id @default(cuid())
+  address      String   @unique
+  displayName  String?
+  // Lowercased displayName — DB-enforced case-insensitive uniqueness for handles
+  nameKey      String?  @unique
+  isVerified   Boolean  @default(false)
+  // One-way scrypt hash (scrypt:N:r:p:salt:hash) — the password itself is never stored
+  passwordHash String?
+  chatRole     String?  // "op" | "voice" — persisted IRC-style channel status
+  frozen       String?  // "bbs" (barred from BBS) | "all" (barred from everything)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -99,31 +105,161 @@ model User {
   settings    UserSettings?
   watchlist   UserWatchlist?
   state       UserState?
+  game        UserGame?
+  rpgEntries  RpgEntry[]
+  contestEntries ContestEntry[]
+  topics      BbsTopic[]
+  posts       BbsPost[]
+  mailSent    BbsMail[]  @relation("mailSent")
+  mailRecv    BbsMail[]  @relation("mailRecv")
+}
+
+// ── BBS message board ─────────────────────────────────────────────────────────
+model BbsTopic {
+  id        String    @id @default(cuid())
+  authorId  String
+  author    User      @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  title     String
+  pinned    Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt // bumped on reply — drives board sort order
+  posts     BbsPost[]
+}
+
+model BbsPost {
+  id        String   @id @default(cuid())
+  topicId   String
+  topic     BbsTopic @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  body      String
+  createdAt DateTime @default(now())
+
+  @@index([topicId, createdAt])
+}
+
+// ── BBS private mail (user → user by unique display name) ────────────────────
+model BbsMail {
+  id        String    @id @default(cuid())
+  fromId    String
+  from      User      @relation("mailSent", fields: [fromId], references: [id], onDelete: Cascade)
+  toId      String
+  to        User      @relation("mailRecv", fields: [toId], references: [id], onDelete: Cascade)
+  body      String
+  createdAt DateTime  @default(now())
+  readAt    DateTime?
+
+  @@index([toId, readAt])
+}
+
+// ── BBS counters (calls today / all time) ─────────────────────────────────────
+model BbsCounter {
+  id    String @id // "calls:total" or "calls:<YYYY-MM-DD>"
+  value Int    @default(0)
+}
+
+// ── Chat lounge (single channel + sysop DM lines) ────────────────────────────
+model ChatMessage {
+  id        String   @id @default(cuid())
+  channel   String   @default("main") // "main" | "dm:<ChatDM.id>"
+  handle    String   // denormalized sender ("ZeccBot", "*system*", or a user handle)
+  kind      String   @default("msg") // msg | me | system | bot
+  body      String
+  createdAt DateTime @default(now())
+
+  @@index([channel, createdAt])
+}
+
+model ChatChannel {
+  id    String  @id // "main"
+  topic String  @default("privacy is power · keep it comfy")
+  muted Boolean @default(false)
+}
+
+// Sysop → user private line. User must accept; sysop can force.
+model ChatDM {
+  id        String   @id @default(cuid())
+  userId    String   // target user
+  status    String   @default("pending") // pending | accepted | declined | forced | closed
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Weekly paid-tournament entry for the BBS RPG. One entry per user per week;
+// the user's single RPG character IS their contest identity. Payment is a
+// 0.01 ZEC memo round-trip to the system wallet (same machinery as auth).
+model RpgEntry {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  weekId     String
+  nonce      String    @unique
+  status     String    @default("pending") // pending → paid; pending entries expire
+  valueZat   Int
+  memoText   String
+  zip321     String
+  fundedTxid String?
+  score      Int       @default(0)
+  rank       Int?
+  payoutZat  BigInt?
+  payoutTxid String?
+  paidAt     DateTime?
+  createdAt  DateTime  @default(now())
+  expiresAt  DateTime
+
+  @@unique([userId, weekId])
+  @@index([weekId, status])
+}
+
+// BBS RPG save — Json blob plus denormalized stats for the public users list
+model UserGame {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  data         Json
+  level        Int      @default(1)
+  class        String?
+  score        Int      @default(0)
+  lastPlayedAt DateTime @default(now())
+  createdAt    DateTime @default(now())
 }
 
 model UserSession {
   id        String   @id @default(cuid())
   userId    String
   token     String   @unique @default(cuid())
-  expiresAt DateTime
+  // "challenge" = fresh ownership verification (may reset password), "login" = password login
+  via        String   @default("login")
+  lastSeenAt DateTime @default(now()) // heartbeat — drives "users online"
+  revokedAt  DateTime? // set when a newer login for this user supersedes this session
+  revokedReason String? // e.g. "signed_in_elsewhere"
+  expiresAt  DateTime
   createdAt DateTime @default(now())
 
   user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model AuthChallenge {
-  id        String   @id @default(cuid())
-  nonce     String   @unique
-  userId    String
-  valueZat  Int
-  toAddress String
-  zip321    String
-  verified  Boolean  @default(false)
-  sessionId String?
-  expiresAt DateTime
-  createdAt DateTime @default(now())
+  id         String   @id @default(cuid())
+  nonce      String   @unique
+  userId     String
+  kind       String   @default("taddr")   // taddr | shielded
+  status     String   @default("pending") // pending -> funded -> code_sent -> verified
+  code       String?                      // 6-digit code for shielded flow
+  codeTries  Int      @default(0)
+  fundedTxid String?
+  valueZat   Int
+  toAddress  String
+  zip321     String
+  verified   Boolean  @default(false)
+  sessionId  String?
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
 
   user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([userId, status])
 }
 
 model UserSettings {
@@ -151,4 +287,46 @@ model UserState {
   updatedAt DateTime @updatedAt
 
   user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ── Admin-configurable tournaments (multi-game, multiple concurrent) ──────────
+model Tournament {
+  id         String   @id @default(cuid())
+  game       String   // "rpg" | "shmup"
+  name       String
+  feeZat     Int
+  splitCsv   String   @default("70,20,10") // payout % by rank
+  startAt    DateTime
+  endAt      DateTime
+  status     String   @default("scheduled") // scheduled | open | closed
+  commitHash String?
+  commitTxid String?
+  createdAt  DateTime @default(now())
+  entries    ContestEntry[]
+
+  @@index([game, status])
+}
+
+model ContestEntry {
+  id           String     @id @default(cuid())
+  tournamentId String
+  tournament   Tournament @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
+  userId       String
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  nonce        String     @unique
+  status       String     @default("pending") // pending | paid
+  valueZat     Int
+  memoText     String
+  zip321       String
+  fundedTxid   String?
+  score        Int        @default(0)
+  rank         Int?
+  payoutZat    BigInt?
+  payoutTxid   String?
+  paidAt       DateTime?
+  createdAt    DateTime   @default(now())
+  expiresAt    DateTime
+
+  @@unique([tournamentId, userId])
+  @@index([tournamentId, status])
 }
