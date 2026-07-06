@@ -157,24 +157,43 @@ export async function rpgRoutes(server: FastifyInstance) {
   server.get('/admin/players', async (req, reply) => {
     const user = await requireVerified(req);
     if (!user || !isAdmin(user)) return reply.status(403).send({ error: 'Sysop only' });
-    const games = await prisma.userGame.findMany({
-      include: { user: { select: { displayName: true, frozen: true, chatRole: true } } },
-      orderBy: { lastPlayedAt: 'desc' },
-      take: 200,
-    });
-    return reply.send({
-      players: games.map((g) => {
-        const run = (g.data as { run?: RunState } | null)?.run;
-        return {
-          handle: g.user.displayName,
-          frozen: g.user.frozen, chatRole: g.user.chatRole,
-          level: g.level, class: g.class, score: g.score,
-          phase: run?.phase ?? null,
-          rebirthAt: run?.player?.rebirthAt ?? null,
-          lastPlayedAt: g.lastPlayedAt,
-        };
+    // ALL verified users (not just RPG players), with live-session presence so the
+    // sysop can see/chat/freeze anyone who's logged into the OS — BBS or not.
+    const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+    const now = Date.now();
+    const [users, sessions] = await Promise.all([
+      prisma.user.findMany({
+        where: { isVerified: true, displayName: { not: null } },
+        include: { game: true },
+        take: 300,
       }),
+      prisma.userSession.groupBy({
+        by: ['userId'],
+        where: { revokedAt: null, expiresAt: { gt: new Date() } },
+        _max: { lastSeenAt: true },
+      }),
+    ]);
+    const seen = new Map(sessions.map((s) => [s.userId, s._max.lastSeenAt?.getTime() ?? 0]));
+    const players = users.map((u) => {
+      const run = (u.game?.data as { run?: RunState } | null)?.run;
+      const lastSeen = seen.get(u.id) ?? 0;
+      return {
+        handle: u.displayName,
+        online: lastSeen >= now - ONLINE_WINDOW_MS,
+        lastSeenAt: lastSeen ? new Date(lastSeen) : null,
+        frozen: u.frozen, chatRole: u.chatRole,
+        level: u.game?.level ?? null, class: u.game?.class ?? null, score: u.game?.score ?? null,
+        phase: run?.phase ?? null,
+        rebirthAt: run?.player?.rebirthAt ?? null,
+        lastPlayedAt: u.game?.lastPlayedAt ?? null,
+      };
     });
+    // online first, then most-recently-seen, then handle
+    players.sort((a, b) =>
+      Number(b.online) - Number(a.online)
+      || (b.lastSeenAt?.getTime() ?? 0) - (a.lastSeenAt?.getTime() ?? 0)
+      || (a.handle ?? '').localeCompare(b.handle ?? ''));
+    return reply.send({ players });
   });
 
   server.post<{ Body: { handle: string } }>('/admin/clear-timeout', async (req, reply) => {
